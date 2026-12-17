@@ -1,0 +1,167 @@
+# Reusable: deploys the admin frontend (Vite + React, frontend/admin) to one server.
+# Called by manualProdDeployment.yml.
+#
+# The admin is a static site: it is built on the GitHub runner and only `dist/` is
+# copied. On the server PM2 serves it with `serve -s dist -l 4000` (deploy/PM2_CMD.md).
+#   runner:  write .env -> npm ci -> npm run build
+#   server:  copy dist to <remote_path>/dist.new -> pm2 delete -> swap dist -> pm2 start -> pm2 save
+# The previous build is kept in <remote_path>/dist.old until the next deploy, for a manual rollback.
+
+name: Deploy admin frontend (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: "Environment name, used in logs only (prod)"
+        type: string
+        required: true
+      remote_path:
+        description: "Admin frontend folder on the server, relative to the SSH user's home"
+        type: string
+        default: "apps/somerville-mobile/admin"
+    secrets:
+      ssh_key:
+        description: "Private SSH key (PEM) for the server"
+        required: true
+      ssh_user:
+        description: "SSH user, e.g. ubuntu"
+        required: true
+      host:
+        description: "Server IP or host name"
+        required: true
+      env_file_content:
+        description: "Contents of the admin .env (VITE_API_BASE_URL)"
+        required: true
+
+env:
+  FRONTEND_PATH: "frontend/admin"
+  # Existing PM2 process name on the server.
+  APP_NAME: "admin"
+  # Fixed in frontend/admin/vite.config.ts (appPort).
+  APP_PORT: "4000"
+  NODE_VERSION: "22"
+
+jobs:
+  deploy:
+    name: Deploy admin frontend (${{ inputs.environment }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      SSH_KEY: ${{ secrets.ssh_key }}
+      SSH_USER: ${{ secrets.ssh_user }}
+      HOST: ${{ secrets.host }}
+      ENV_FILE_CONTENT: ${{ secrets.env_file_content }}
+      TARGET_ENV: ${{ inputs.environment }}
+      REMOTE_PATH: ${{ inputs.remote_path }}
+
+    steps:
+      - name: Start admin frontend deployment
+        run: |
+          echo "[INFO] ======================================"
+          echo "[INFO] Admin frontend deployment ($TARGET_ENV)"
+          echo "[INFO] Branch: $GITHUB_REF_NAME  Commit: $GITHUB_SHA"
+          echo "[INFO] ======================================"
+
+      - name: Validate secrets
+        run: |
+          failed=0
+          [ -n "$SSH_KEY" ]          || { echo "::error::Missing secret: ssh_key (PROD_EC2_SSH_KEY)"; failed=1; }
+          [ -n "$SSH_USER" ]         || { echo "::error::Missing secret: ssh_user (PROD_EC2_USERNAME)"; failed=1; }
+          [ -n "$HOST" ]             || { echo "::error::Missing secret: host (PROD_EC2_IP)"; failed=1; }
+          [ -n "$ENV_FILE_CONTENT" ] || { echo "::error::Missing secret: env_file_content (PROD_ADMIN_ENV)"; failed=1; }
+          exit $failed
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: ${{ env.FRONTEND_PATH }}/package-lock.json
+
+      - name: Write the env file
+        working-directory: ${{ env.FRONTEND_PATH }}
+        run: |
+          # VITE_* values are baked into the build; the server never needs this file.
+          printf '%s\n' "$ENV_FILE_CONTENT" | tr -d '\r' > .env
+          echo "[INFO] .env written"
+
+      - name: Install dependencies
+        working-directory: ${{ env.FRONTEND_PATH }}
+        run: npm ci --no-audit --no-fund
+
+      - name: Build
+        working-directory: ${{ env.FRONTEND_PATH }}
+        run: |
+          npm run build
+          [ -f dist/index.html ] || { echo "::error::Build output is missing dist/index.html"; exit 1; }
+
+      - name: Set up SSH
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$SSH_KEY" | tr -d '\r' > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H "$HOST" >> ~/.ssh/known_hosts 2>/dev/null
+          cat > ~/.ssh/config <<EOF
+          Host deploy-target
+            HostName $HOST
+            User $SSH_USER
+            IdentityFile ~/.ssh/deploy_key
+            IdentitiesOnly yes
+            StrictHostKeyChecking yes
+            ServerAliveInterval 30
+          EOF
+          ssh deploy-target "mkdir -p '$REMOTE_PATH' && rm -rf '$REMOTE_PATH/dist.new'"
+          echo "[INFO] SSH connection OK"
+
+      - name: Copy the build to the server
+        working-directory: ${{ env.FRONTEND_PATH }}
+        run: |
+          rsync -az dist/ "deploy-target:$REMOTE_PATH/dist.new/"
+          echo "[INFO] Build copied to ~/$REMOTE_PATH/dist.new"
+
+      - name: Restart on the server
+        run: |
+          ssh deploy-target bash -s -- "$REMOTE_PATH" "$APP_NAME" "$APP_PORT" <<'REMOTE'
+          set -eo pipefail
+          # Non-interactive SSH shells skip ~/.bashrc: load nvm if node is installed with it.
+          export NVM_DIR="$HOME/.nvm"
+          [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"
+          set -u
+
+          REMOTE_PATH="$1"; APP_NAME="$2"; APP_PORT="$3"
+
+          for cmd in node pm2 serve; do
+            command -v "$cmd" >/dev/null || { echo "[ERROR] '$cmd' is not installed on the server (serve: npm install -g serve)"; exit 1; }
+          done
+          echo "[INFO] node $(node -v), pm2 $(pm2 -v)"
+
+          cd "$REMOTE_PATH"
+
+          echo "[INFO] Switching to the new build..."
+          pm2 delete "$APP_NAME" >/dev/null 2>&1 || true
+          rm -rf dist.old
+          if [ -d dist ]; then mv dist dist.old; fi
+          mv dist.new dist
+
+          echo "[INFO] Starting $APP_NAME (serve -s dist -l $APP_PORT)..."
+          pm2 start serve --name "$APP_NAME" -- -s dist -l "$APP_PORT"
+          pm2 save
+          pm2 list
+          REMOTE
+
+      - name: Summary
+        if: success()
+        run: |
+          {
+            echo "### Admin frontend deployed ($TARGET_ENV)"
+            echo "- Branch: \`$GITHUB_REF_NAME\`, commit: \`${GITHUB_SHA::7}\`"
+            echo "- \`$APP_NAME\` serving \`~/$REMOTE_PATH/dist\` on port $APP_PORT (previous build in \`dist.old\`)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove SSH key and env file
+        if: always()
+        run: rm -f ~/.ssh/deploy_key "$FRONTEND_PATH/.env"

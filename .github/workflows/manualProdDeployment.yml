@@ -1,0 +1,107 @@
+# Manual deploy to the prod server: tick what to deploy.
+# Deploys the branch picked in "Use workflow from", which must be `main`.
+#
+# All three apps run on one EC2 under PM2 (names: backend, customer, admin).
+# They deploy one after another (backend -> customer -> admin), never in parallel,
+# so the server never installs two apps at once. A later app still deploys if an
+# earlier one failed or was not ticked.
+#
+# Secrets (Settings -> Secrets and variables -> Actions):
+#   PROD_EC2_SSH_KEY    private key (.pem contents)
+#   PROD_EC2_USERNAME   e.g. ubuntu
+#   PROD_EC2_IP         server IP
+#   PROD_BACKEND_ENV    full backend .env          (written to the server)
+#   PROD_CUSTOMER_ENV   customer-v1 .env           (used for the build and written to the server)
+#   PROD_ADMIN_ENV      admin .env                 (used for the build only)
+
+name: Manual Prod Deployment
+
+on:
+  workflow_dispatch:
+    inputs:
+      deploy_backend:
+        description: "Backend API (pm2: backend)"
+        type: boolean
+        default: false
+      deploy_customer:
+        description: "Customer frontend (pm2: customer)"
+        type: boolean
+        default: false
+      deploy_admin:
+        description: "Admin frontend (pm2: admin)"
+        type: boolean
+        default: false
+
+# Never two deploys to the prod server at once.
+# A running deploy is not cancelled (that could leave the server half-installed).
+concurrency:
+  group: prod-deployment
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  validate_inputs:
+    name: Validate selection
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ensure main is deployed and at least one app is selected
+        env:
+          DEPLOY_BACKEND: ${{ inputs.deploy_backend }}
+          DEPLOY_CUSTOMER: ${{ inputs.deploy_customer }}
+          DEPLOY_ADMIN: ${{ inputs.deploy_admin }}
+        run: |
+          if [ "$GITHUB_REF_NAME" != "main" ]; then
+            echo "::error::Prod deploys only from main (picked: $GITHUB_REF_NAME)"
+            exit 1
+          fi
+          if [ "$DEPLOY_BACKEND" != "true" ] && [ "$DEPLOY_CUSTOMER" != "true" ] && [ "$DEPLOY_ADMIN" != "true" ]; then
+            echo "::error::Select at least one: deploy_backend, deploy_customer or deploy_admin"
+            exit 1
+          fi
+          echo "[INFO] Branch: $GITHUB_REF_NAME  Backend: $DEPLOY_BACKEND  Customer: $DEPLOY_CUSTOMER  Admin: $DEPLOY_ADMIN"
+          {
+            echo "### Manual prod deployment"
+            echo "- Branch: \`$GITHUB_REF_NAME\`, commit: \`${GITHUB_SHA::7}\`"
+            echo "- Backend: $DEPLOY_BACKEND, Customer: $DEPLOY_CUSTOMER, Admin: $DEPLOY_ADMIN"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  backend:
+    name: Backend
+    needs: validate_inputs
+    if: inputs.deploy_backend
+    uses: ./.github/workflows/reusableBackendDeploy.yml
+    with:
+      environment: prod
+    secrets:
+      ssh_key: ${{ secrets.PROD_EC2_SSH_KEY }}
+      ssh_user: ${{ secrets.PROD_EC2_USERNAME }}
+      host: ${{ secrets.PROD_EC2_IP }}
+      env_file_content: ${{ secrets.PROD_BACKEND_ENV }}
+
+  customer:
+    name: Customer frontend
+    needs: [validate_inputs, backend]
+    if: ${{ !cancelled() && needs.validate_inputs.result == 'success' && inputs.deploy_customer }}
+    uses: ./.github/workflows/reusableCustomerDeploy.yml
+    with:
+      environment: prod
+    secrets:
+      ssh_key: ${{ secrets.PROD_EC2_SSH_KEY }}
+      ssh_user: ${{ secrets.PROD_EC2_USERNAME }}
+      host: ${{ secrets.PROD_EC2_IP }}
+      env_file_content: ${{ secrets.PROD_CUSTOMER_ENV }}
+
+  admin:
+    name: Admin frontend
+    needs: [validate_inputs, customer]
+    if: ${{ !cancelled() && needs.validate_inputs.result == 'success' && inputs.deploy_admin }}
+    uses: ./.github/workflows/reusableAdminDeploy.yml
+    with:
+      environment: prod
+    secrets:
+      ssh_key: ${{ secrets.PROD_EC2_SSH_KEY }}
+      ssh_user: ${{ secrets.PROD_EC2_USERNAME }}
+      host: ${{ secrets.PROD_EC2_IP }}
+      env_file_content: ${{ secrets.PROD_ADMIN_ENV }}

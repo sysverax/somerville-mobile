@@ -1,0 +1,155 @@
+# Reusable: deploys the backend (Express API, plain JS, no build step) to one server.
+# Called by manualProdDeployment.yml.
+#
+#   copy backend/ -> write .env -> npm install (prod deps) -> pm2 delete + start -> pm2 save
+#
+# The logger writes to ../logs (one level above the backend folder), so logs are
+# never touched by the copy. Uploads go to S3 (multer memory storage), so the
+# backend folder holds no other server-side state.
+# No health check: check `pm2 list` / `pm2 logs backend` on the server after a deploy.
+
+name: Deploy backend (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: "Environment name, used in logs only (prod)"
+        type: string
+        required: true
+      remote_path:
+        description: "Backend folder on the server, relative to the SSH user's home"
+        type: string
+        default: "apps/somerville-mobile/backend"
+    secrets:
+      ssh_key:
+        description: "Private SSH key (PEM) for the server"
+        required: true
+      ssh_user:
+        description: "SSH user, e.g. ubuntu"
+        required: true
+      host:
+        description: "Server IP or host name"
+        required: true
+      env_file_content:
+        description: "Full contents of the backend .env"
+        required: true
+
+env:
+  BACKEND_PATH: "backend"
+  # Existing PM2 process name on the server.
+  APP_NAME: "backend"
+
+jobs:
+  deploy:
+    name: Deploy backend (${{ inputs.environment }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      SSH_KEY: ${{ secrets.ssh_key }}
+      SSH_USER: ${{ secrets.ssh_user }}
+      HOST: ${{ secrets.host }}
+      ENV_FILE_CONTENT: ${{ secrets.env_file_content }}
+      TARGET_ENV: ${{ inputs.environment }}
+      REMOTE_PATH: ${{ inputs.remote_path }}
+
+    steps:
+      - name: Start backend deployment
+        run: |
+          echo "[INFO] ======================================"
+          echo "[INFO] Backend deployment ($TARGET_ENV)"
+          echo "[INFO] Branch: $GITHUB_REF_NAME  Commit: $GITHUB_SHA"
+          echo "[INFO] ======================================"
+
+      - name: Validate secrets
+        run: |
+          failed=0
+          [ -n "$SSH_KEY" ]          || { echo "::error::Missing secret: ssh_key (PROD_EC2_SSH_KEY)"; failed=1; }
+          [ -n "$SSH_USER" ]         || { echo "::error::Missing secret: ssh_user (PROD_EC2_USERNAME)"; failed=1; }
+          [ -n "$HOST" ]             || { echo "::error::Missing secret: host (PROD_EC2_IP)"; failed=1; }
+          [ -n "$ENV_FILE_CONTENT" ] || { echo "::error::Missing secret: env_file_content (PROD_BACKEND_ENV)"; failed=1; }
+          exit $failed
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up SSH
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$SSH_KEY" | tr -d '\r' > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H "$HOST" >> ~/.ssh/known_hosts 2>/dev/null
+          cat > ~/.ssh/config <<EOF
+          Host deploy-target
+            HostName $HOST
+            User $SSH_USER
+            IdentityFile ~/.ssh/deploy_key
+            IdentitiesOnly yes
+            StrictHostKeyChecking yes
+            ServerAliveInterval 30
+          EOF
+          ssh deploy-target "mkdir -p '$REMOTE_PATH'"
+          echo "[INFO] SSH connection OK"
+
+      - name: Copy backend files to the server
+        run: |
+          # Excluded paths are also protected from --delete, so the server's
+          # .env, node_modules and package-lock.json (not in git) stay in place.
+          rsync -az --delete \
+            --exclude='node_modules/' \
+            --exclude='logs/' \
+            --exclude='coverage/' \
+            --exclude='.env*' \
+            --exclude='package-lock.json' \
+            "$BACKEND_PATH/" "deploy-target:$REMOTE_PATH/"
+          echo "[INFO] Files copied"
+
+      - name: Write the env file
+        run: |
+          # dotenv.config() in src/config/envConfig.js reads .env from the working directory.
+          printf '%s\n' "$ENV_FILE_CONTENT" | tr -d '\r' | \
+            ssh deploy-target "umask 077 && cat > '$REMOTE_PATH/.env'"
+          echo "[INFO] .env written"
+
+      - name: Install and restart on the server
+        run: |
+          ssh deploy-target bash -s -- "$REMOTE_PATH" "$APP_NAME" <<'REMOTE'
+          set -eo pipefail
+          # Non-interactive SSH shells skip ~/.bashrc: load nvm if node is installed with it.
+          export NVM_DIR="$HOME/.nvm"
+          [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"
+          set -u
+
+          REMOTE_PATH="$1"; APP_NAME="$2"
+
+          for cmd in node npm pm2; do
+            command -v "$cmd" >/dev/null || { echo "[ERROR] '$cmd' is not installed on the server"; exit 1; }
+          done
+          echo "[INFO] node $(node -v), npm $(npm -v), pm2 $(pm2 -v)"
+
+          cd "$REMOTE_PATH"
+
+          # package-lock.json is gitignored for the backend, so `npm ci` cannot be used.
+          echo "[INFO] Installing production dependencies (npm install)..."
+          npm install --omit=dev --no-audit --no-fund
+
+          # delete + start (not restart) so the process always runs from this folder.
+          echo "[INFO] Restarting $APP_NAME (npm start)..."
+          pm2 delete "$APP_NAME" >/dev/null 2>&1 || true
+          pm2 start npm --name "$APP_NAME" -- start
+          pm2 save
+          pm2 list
+          REMOTE
+
+      - name: Summary
+        if: success()
+        run: |
+          {
+            echo "### Backend deployed ($TARGET_ENV)"
+            echo "- Branch: \`$GITHUB_REF_NAME\`, commit: \`${GITHUB_SHA::7}\`"
+            echo "- \`$APP_NAME\` restarted from \`~/$REMOTE_PATH\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove SSH key
+        if: always()
+        run: rm -f ~/.ssh/deploy_key

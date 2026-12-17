@@ -1,0 +1,177 @@
+# Reusable: deploys the customer frontend (Next.js, frontend/customer-v1) to one server.
+# Called by manualProdDeployment.yml.
+#
+# The Next.js build runs on the GitHub runner, NOT on the EC2: the build needs more
+# RAM than the instance has (see deploy/README.md). Flow:
+#   runner:  write .env -> npm install -> npm run build
+#   server:  copy the build to <remote_path>.new -> npm ci (prod deps, from the runner's lock file)
+#            -> pm2 delete -> swap folders -> pm2 start -> pm2 save
+# The running site is only stopped once the new release is fully installed, so a
+# failed copy or install leaves it untouched. The previous release is kept in
+# <remote_path>.old until the next deploy, for a manual rollback.
+
+name: Deploy customer frontend (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: "Environment name, used in logs only (prod)"
+        type: string
+        required: true
+      remote_path:
+        description: "Customer frontend folder on the server, relative to the SSH user's home"
+        type: string
+        default: "apps/somerville-mobile/customer"
+    secrets:
+      ssh_key:
+        description: "Private SSH key (PEM) for the server"
+        required: true
+      ssh_user:
+        description: "SSH user, e.g. ubuntu"
+        required: true
+      host:
+        description: "Server IP or host name"
+        required: true
+      env_file_content:
+        description: "Contents of the customer .env (NEXT_PUBLIC_API_BASE_URL, NEXT_PUBLIC_SHOP_*)"
+        required: true
+
+env:
+  FRONTEND_PATH: "frontend/customer-v1"
+  # Existing PM2 process name on the server. `npm run start` is `next start` (port 3000).
+  APP_NAME: "customer"
+  NODE_VERSION: "22"
+
+jobs:
+  deploy:
+    name: Deploy customer frontend (${{ inputs.environment }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      SSH_KEY: ${{ secrets.ssh_key }}
+      SSH_USER: ${{ secrets.ssh_user }}
+      HOST: ${{ secrets.host }}
+      ENV_FILE_CONTENT: ${{ secrets.env_file_content }}
+      TARGET_ENV: ${{ inputs.environment }}
+      REMOTE_PATH: ${{ inputs.remote_path }}
+
+    steps:
+      - name: Start customer frontend deployment
+        run: |
+          echo "[INFO] ======================================"
+          echo "[INFO] Customer frontend deployment ($TARGET_ENV)"
+          echo "[INFO] Branch: $GITHUB_REF_NAME  Commit: $GITHUB_SHA"
+          echo "[INFO] ======================================"
+
+      - name: Validate secrets
+        run: |
+          failed=0
+          [ -n "$SSH_KEY" ]          || { echo "::error::Missing secret: ssh_key (PROD_EC2_SSH_KEY)"; failed=1; }
+          [ -n "$SSH_USER" ]         || { echo "::error::Missing secret: ssh_user (PROD_EC2_USERNAME)"; failed=1; }
+          [ -n "$HOST" ]             || { echo "::error::Missing secret: host (PROD_EC2_IP)"; failed=1; }
+          [ -n "$ENV_FILE_CONTENT" ] || { echo "::error::Missing secret: env_file_content (PROD_CUSTOMER_ENV)"; failed=1; }
+          exit $failed
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Write the env file
+        working-directory: ${{ env.FRONTEND_PATH }}
+        run: |
+          # NEXT_PUBLIC_* values are baked into the build, so .env must exist before `npm run build`.
+          printf '%s\n' "$ENV_FILE_CONTENT" | tr -d '\r' > .env
+          echo "[INFO] .env written"
+
+      - name: Install dependencies
+        working-directory: ${{ env.FRONTEND_PATH }}
+        # package-lock.json is gitignored here, so `npm install` (it creates one).
+        # --legacy-peer-deps: the project's .npmrc sets it, but that file is UTF-16 and npm may not read it.
+        run: npm install --legacy-peer-deps --no-audit --no-fund
+
+      - name: Build
+        working-directory: ${{ env.FRONTEND_PATH }}
+        run: npm run build
+
+      - name: Set up SSH
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$SSH_KEY" | tr -d '\r' > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H "$HOST" >> ~/.ssh/known_hosts 2>/dev/null
+          cat > ~/.ssh/config <<EOF
+          Host deploy-target
+            HostName $HOST
+            User $SSH_USER
+            IdentityFile ~/.ssh/deploy_key
+            IdentitiesOnly yes
+            StrictHostKeyChecking yes
+            ServerAliveInterval 30
+          EOF
+          ssh deploy-target "rm -rf '$REMOTE_PATH.new' && mkdir -p '$REMOTE_PATH.new'"
+          echo "[INFO] SSH connection OK"
+
+      - name: Copy the build to the server
+        working-directory: ${{ env.FRONTEND_PATH }}
+        run: |
+          # package-lock.json from this build pins the exact versions installed on the server.
+          # next.config.ts is read again by `next start` (images.remotePatterns etc.).
+          rsync -az \
+            --exclude='.next/cache/' \
+            .next public package.json package-lock.json next.config.ts .env \
+            "deploy-target:$REMOTE_PATH.new/"
+          ssh deploy-target "chmod 600 '$REMOTE_PATH.new/.env'"
+          echo "[INFO] Build copied to ~/$REMOTE_PATH.new"
+
+      - name: Install and restart on the server
+        run: |
+          ssh deploy-target bash -s -- "$REMOTE_PATH" "$APP_NAME" <<'REMOTE'
+          set -eo pipefail
+          # Non-interactive SSH shells skip ~/.bashrc: load nvm if node is installed with it.
+          export NVM_DIR="$HOME/.nvm"
+          [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"
+          set -u
+
+          REMOTE_PATH="$1"; APP_NAME="$2"
+          NEW="$HOME/$REMOTE_PATH.new"; OLD="$HOME/$REMOTE_PATH.old"; CURRENT="$HOME/$REMOTE_PATH"
+
+          for cmd in node npm pm2; do
+            command -v "$cmd" >/dev/null || { echo "[ERROR] '$cmd' is not installed on the server"; exit 1; }
+          done
+          echo "[INFO] node $(node -v), npm $(npm -v), pm2 $(pm2 -v)"
+
+          echo "[INFO] Installing production dependencies (npm ci)..."
+          cd "$NEW"
+          npm ci --omit=dev --legacy-peer-deps --no-audit --no-fund
+          cd "$HOME"
+
+          echo "[INFO] Switching to the new release..."
+          pm2 delete "$APP_NAME" >/dev/null 2>&1 || true
+          rm -rf "$OLD"
+          if [ -d "$CURRENT" ]; then mv "$CURRENT" "$OLD"; fi
+          mv "$NEW" "$CURRENT"
+
+          echo "[INFO] Starting $APP_NAME (npm run start)..."
+          cd "$CURRENT"
+          pm2 start npm --name "$APP_NAME" -- run start
+          pm2 save
+          pm2 list
+          REMOTE
+
+      - name: Summary
+        if: success()
+        run: |
+          {
+            echo "### Customer frontend deployed ($TARGET_ENV)"
+            echo "- Branch: \`$GITHUB_REF_NAME\`, commit: \`${GITHUB_SHA::7}\`"
+            echo "- \`$APP_NAME\` restarted from \`~/$REMOTE_PATH\` (previous release in \`~/$REMOTE_PATH.old\`)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove SSH key and env file
+        if: always()
+        run: rm -f ~/.ssh/deploy_key "$FRONTEND_PATH/.env"
