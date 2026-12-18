@@ -1,6 +1,7 @@
 "use client";
 
 import { motion } from "framer-motion";
+import { SHOP_PHONES } from "@/src/lib/shopPhones";
 import Link from "next/link";
 import {
   Wrench,
@@ -449,7 +450,12 @@ const AboutPage = () => {
                 <div>
                   <h4 className="font-semibold">Phone</h4>
                   <p className="text-sm text-muted-foreground">
-                    {process.env.NEXT_PUBLIC_SHOP_PHONE}
+                    {SHOP_PHONES.map((phone, i) => (
+                      <span key={phone.label}>
+                        {i > 0 && <br />}
+                        {phone.label}: {phone.display}
+                      </span>
+                    ))}
                   </p>
                 </div>
               </div>

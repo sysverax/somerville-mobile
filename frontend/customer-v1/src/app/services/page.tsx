@@ -1,5 +1,6 @@
 "use client";
 import { motion } from "framer-motion";
+import { PRIMARY_PHONE } from "@/src/lib/shopPhones";
 import Link from "next/link";
 import { 
   Wrench, 
@@ -122,7 +123,7 @@ const ServicesPage = () => {
                 <Link href="/booking">Book a Repair</Link>
               </Button>
               <Button size="lg" variant="outline" asChild>
-                <a href="tel:0359776911">Call for Quote</a>
+                <a href={PRIMARY_PHONE.href}>Call for Quote</a>
               </Button>
             </div>
           </motion.div>

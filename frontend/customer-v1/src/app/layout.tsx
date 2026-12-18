@@ -6,7 +6,11 @@ import { Toaster } from "@/src/components/ui/toaster";
 const GA_MEASUREMENT_ID = "G-KBZFXW5YP8";
 
 export const metadata: Metadata = {
+  metadataBase: new URL("https://somervillemobile.com.au"),
   title: "Somerville Mobile",
+  alternates: {
+    canonical: "/",
+  },
 
   icons: {
     icon: "/favicon.ico",

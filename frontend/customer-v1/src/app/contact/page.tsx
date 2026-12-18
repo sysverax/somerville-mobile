@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { PRIMARY_PHONE, SHOP_PHONES } from "@/src/lib/shopPhones";
 import { motion } from "framer-motion";
 import { Mail, Phone, MapPin, Clock, Send, CheckCircle } from "lucide-react";
 import { Button } from "@/src/components/ui/button";
@@ -50,8 +51,17 @@ const ContactPage = () => {
     {
       icon: Phone,
       title: "Phone",
-      content: process.env.NEXT_PUBLIC_SHOP_PHONE || "(03) 5977 6911",
-      link: `tel:${process.env.NEXT_PUBLIC_SHOP_PHONE?.replace(/\s+/g, "") || "0359776911"}`,
+      content: (
+        <>
+          {SHOP_PHONES.map((phone, i) => (
+            <span key={phone.label}>
+              {i > 0 && <br />}
+              {phone.label}: {phone.display}
+            </span>
+          ))}
+        </>
+      ),
+      link: PRIMARY_PHONE.href,
     },
     {
       icon: Mail,
@@ -365,7 +375,7 @@ const ContactPage = () => {
                 <a href="/booking">Book Appointment</a>
               </Button>
               <Button size="lg" variant="outline" asChild>
-                <a href="tel:0359776911">Call Now</a>
+                <a href={PRIMARY_PHONE.href}>Call Now</a>
               </Button>
             </div>
           </motion.div>

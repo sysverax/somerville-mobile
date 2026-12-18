@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { SHOP_PHONES } from "@/src/lib/shopPhones";
 import Image from "next/image";
 import { Phone, Mail, MapPin, Facebook, Instagram, Clock } from "lucide-react";
 import logo from "@/public/logo.jpeg";
@@ -142,15 +143,20 @@ const Footer = () => {
           <div className="space-y-4">
             <h4 className="font-semibold">Contact Us</h4>
             <ul className="space-y-3">
-              <li className="flex items-center gap-3 text-muted-foreground text-sm">
-                <Phone className="h-4 w-4 text-primary" />
-                <a
-                  href={`tel:${process.env.NEXT_PUBLIC_SHOP_PHONE || "0359776911"}`}
-                  className="hover:text-foreground transition-colors"
+              {SHOP_PHONES.map((phone) => (
+                <li
+                  key={phone.label}
+                  className="flex items-center gap-3 text-muted-foreground text-sm"
                 >
-                  {process.env.NEXT_PUBLIC_SHOP_PHONE || "(03) 5977 6911"}
-                </a>
-              </li>
+                  <Phone className="h-4 w-4 text-primary" />
+                  <a
+                    href={phone.href}
+                    className="hover:text-foreground transition-colors"
+                  >
+                    {phone.label}: {phone.display}
+                  </a>
+                </li>
+              ))}
               <li className="flex items-center gap-3 text-muted-foreground text-sm">
                 <Mail className="h-4 w-4 text-primary" />
                 <a

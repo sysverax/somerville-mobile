@@ -1,6 +1,7 @@
 "use client";
 
 import { motion } from "framer-motion";
+import { SHOP_PHONES } from "@/src/lib/shopPhones";
 import { FileText, Mail, Phone, MapPin } from "lucide-react";
 import Layout from "@/src/components/layout/Layout";
 
@@ -238,7 +239,12 @@ const TermsPage = () => {
                   <div className="flex items-center gap-3 text-muted-foreground justify-center ml-0 md:ml-[30px]">
                     <Phone className="h-5 w-5 text-primary" />
                     <span className="text-sm">
-                      {process.env.NEXT_PUBLIC_SHOP_PHONE || "(03) 5977 6911"}
+                      {SHOP_PHONES.map((phone, i) => (
+                        <span key={phone.label}>
+                          {i > 0 && <br />}
+                          {phone.label}: {phone.display}
+                        </span>
+                      ))}
                     </span>
                   </div>
                   <div className="flex items-start gap-3 text-muted-foreground justify-self-end">

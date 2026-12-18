@@ -1,6 +1,7 @@
 "use client";
 
 import { motion } from "framer-motion";
+import { PRIMARY_PHONE } from "@/src/lib/shopPhones";
 import { HelpCircle, Smartphone, Tablet, Laptop, Gamepad2, HardDrive, MessageCircle } from "lucide-react";
 import Layout from "@/src/components/layout/Layout";
 import {
@@ -232,7 +233,7 @@ const FAQPage = () => {
             </p>
             <div className="flex flex-wrap justify-center gap-4">
               <a
-                href="tel:0359776911"
+                href={PRIMARY_PHONE.href}
                 className="inline-flex items-center gap-2 bg-primary text-primary-foreground px-6 py-3 rounded-full font-medium hover:bg-primary/90 transition-colors"
               >
                 Call Now
