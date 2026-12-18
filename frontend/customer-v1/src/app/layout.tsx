@@ -3,7 +3,7 @@ import Script from "next/script";
 import "./globals.css";
 import { Toaster } from "@/src/components/ui/toaster";
 
-const GTM_ID = "GTM-52RQDXLJ";
+const GA_MEASUREMENT_ID = "G-KBZFXW5YP8";
 
 export const metadata: Metadata = {
   title: "Somerville Mobile",
@@ -27,13 +27,14 @@ export default function RootLayout({
         <Script
           id="google-tag"
           strategy="afterInteractive"
-          src={`https://www.googletagmanager.com/gtm.js?id=${GTM_ID}`}
+          src={`https://www.googletagmanager.com/gtag/js?id=${GA_MEASUREMENT_ID}`}
         />
         <Script id="google-tag-init" strategy="afterInteractive">
           {`
             window.dataLayer = window.dataLayer || [];
             function gtag(){dataLayer.push(arguments);}
             gtag('js', new Date());
+            gtag('config', '${GA_MEASUREMENT_ID}');
           `}
         </Script>
       </body>
